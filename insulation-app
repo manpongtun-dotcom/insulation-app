@@ -1,0 +1,234 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+# --- 1. CONFIGURATION & SETUP ---
+st.set_page_config(page_title="Insulation Saver Pro", page_icon="🔥", layout="wide")
+
+# Custom CSS for styling
+st.markdown("""
+<style>
+    .big-font { font-size:20px !important; color: #2E86C1; }
+    .success-box { padding: 10px; background-color: #D4EFDF; border-radius: 5px; }
+</style>
+""", unsafe_allow_html=True)
+
+# --- 2. DATABASE (Steam & Insulation Properties) ---
+# ข้อมูลสมบัติไอน้ำอิ่มตัว (Saturated Steam) แบบย่อ
+steam_table_data = {
+    'Pressure (barg)': [1, 3, 5, 7, 10, 15, 20, 30],
+    'Temp (°C)': [120, 143, 158, 170, 184, 201, 214, 235],
+    'Enthalpy hfg (kJ/kg)': [2201, 2133, 2086, 2047, 2000, 1947, 1900, 1800] # ค่าโดยประมาณ
+}
+df_steam = pd.DataFrame(steam_table_data)
+
+# ข้อมูลวัสดุฉนวน (ค่า k-value โดยประมาณที่ Mean Temp 100°C)
+insulation_data = {
+    'Fiberglass (ใยแก้ว)': 0.045,
+    'Rockwool (ฉนวนใยหิน)': 0.042,
+    'Calcium Silicate': 0.065,
+    'PU Foam': 0.025,
+    'Aerogel': 0.015
+}
+
+# --- 3. CALCULATION ENGINE ---
+def calculate_heat_loss(pipe_size_inch, length_m, t_process, t_ambient, ins_thick_mm, k_ins, efficiency=0.9):
+    # แปลงหน่วย
+    r_in = (pipe_size_inch * 0.0254) / 2  # รัศมีใน (m) - คิดแบบหยาบจากขนาดนิ้ว
+    if ins_thick_mm > 0:
+        r_out = r_in + (ins_thick_mm / 1000)
+    else:
+        r_out = r_in # ท่อเปล่า
+
+    # พื้นที่ผิว (m2)
+    area = 2 * np.pi * r_out * length_m
+    
+    # สัมประสิทธิ์การถ่ายเทความร้อนผิว (h) - ค่าโดยประมาณ
+    # ท่อเปล่า h สูงกว่า (radiation สูง), ท่อหุ้ม h ต่ำกว่า (Aluminium clad)
+    h = 14 if ins_thick_mm == 0 else 6 
+    
+    # คำนวณ Heat Loss (Q)
+    # กรณีท่อเปล่า: Q = h * A * (Tp - Ta)
+    if ins_thick_mm == 0:
+        q_loss = h * area * (t_process - t_ambient)
+        t_surface = t_process
+    else:
+        # กรณีหุ้มฉนวน: ใช้สมการความต้านทานความร้อน (Thermal Resistance)
+        # R_ins = ln(r_out/r_in) / (2*pi*k*L)
+        # R_surf = 1 / (h*A_out)
+        r_ins = np.log(r_out/r_in) / (2 * np.pi * k_ins * length_m)
+        r_surf = 1 / (h * area)
+        r_total = r_ins + r_surf
+        q_loss = (t_process - t_ambient) / r_total
+        
+        # หาอุณหภูมิผิวใหม่ (Surface Temp)
+        # Q = (Ts - Ta) / R_surf  => Ts = (Q * R_surf) + Ta
+        t_surface = (q_loss * r_surf) + t_ambient
+
+    return q_loss, t_surface, area
+
+# --- 4. UI LAYOUT ---
+
+# Header
+st.title("🔥 Insulation Saver Pro")
+st.markdown("**Web Application คำนวณความคุ้มค่ามาตรการหุ้มฉนวน (ท่อ/วาล์ว/หน้าแปลน)** โดย *EnergyMan*")
+st.divider()
+
+# Sidebar: Inputs
+st.sidebar.header("⚙️ ตั้งค่าพารามิเตอร์")
+
+# 4.1 Steam Properties
+st.sidebar.subheader("1. สภาวะการทำงาน")
+press_input = st.sidebar.number_input("แรงดันไอน้ำ (barg)", min_value=0.0, max_value=50.0, value=7.0, step=0.5)
+# Lookup Temp from Pressure (Linear Interpolation)
+t_sat = np.interp(press_input, df_steam['Pressure (barg)'], df_steam['Temp (°C)'])
+st.sidebar.info(f"อุณหภูมิอิ่มตัว (Sat Temp): {t_sat:.1f} °C")
+t_process = st.sidebar.number_input("อุณหภูมิผิวท่อ (°C)", value=float(f"{t_sat:.1f}"))
+t_ambient = st.sidebar.number_input("อุณหภูมิห้อง (°C)", value=35.0)
+
+# 4.2 Economic Inputs
+st.sidebar.subheader("2. ข้อมูลเศรษฐศาสตร์")
+fuel_cost_per_kwh = st.sidebar.number_input("ต้นทุนความร้อน (บาท/kWh)", value=1.50)
+hours_per_year = st.sidebar.number_input("ชั่วโมงทำงานต่อปี", value=7200)
+ins_cost_sqm = st.sidebar.number_input("ราคาฉนวน+ติดตั้ง (บาท/ตร.ม.)", value=700.0)
+
+# 4.3 Measurement Input (Add Data)
+st.header("📝 เพิ่มข้อมูลการตรวจวัด (Input Data)")
+
+col1, col2, col3, col4 = st.columns(4)
+with col1:
+    device_name = st.text_input("ชื่ออุปกรณ์ (เช่น วาล์วไอน้ำ #1)", "Valve-01")
+    p_size = st.selectbox("ขนาดท่อ (นิ้ว)", [2, 3, 4, 6, 8, 10, 12], index=4)
+with col2:
+    eq_len = st.number_input("ความยาวเทียบเท่า (เมตร)", value=2.5, help="รวมความยาวท่อ + วาล์ว + หน้าแปลน")
+    # Hint for user
+    st.caption("Guide: วาล์ว 1 ตัว ≈ 2.5m, หน้าแปลน ≈ 0.5m")
+with col3:
+    ins_type = st.selectbox("ชนิดฉนวน", list(insulation_data.keys()))
+    ins_thick = st.number_input("ความหนาฉนวนที่จะหุ้ม (mm)", value=50)
+with col4:
+    st.write("##") # Spacer
+    add_btn = st.button("➕ คำนวณและเพิ่มรายการ", type="primary")
+
+# --- 5. SESSION STATE & PROCESSING ---
+if 'results' not in st.session_state:
+    st.session_state.results = []
+
+if add_btn:
+    # Calculate Uninsulated (Before)
+    q_bare, t_bare, a_bare = calculate_heat_loss(p_size, eq_len, t_process, t_ambient, 0, 0)
+    
+    # Calculate Insulated (After)
+    k_val = insulation_data[ins_type]
+    q_ins, t_ins, a_ins = calculate_heat_loss(p_size, eq_len, t_process, t_ambient, ins_thick, k_val)
+    
+    # Economic Calc
+    energy_save_kw = (q_bare - q_ins) / 1000
+    money_save_year = energy_save_kw * hours_per_year * fuel_cost_per_kwh
+    invest_cost = a_ins * ins_cost_sqm
+    payback = (invest_cost / money_save_year * 12) if money_save_year > 0 else 0
+
+    # Save to session
+    st.session_state.results.append({
+        "Equipment": device_name,
+        "Size (inch)": p_size,
+        "Temp Surface (Before)": f"{t_bare:.1f}",
+        "Temp Surface (After)": f"{t_ins:.1f}",
+        "Heat Loss Before (W)": f"{q_bare:.0f}",
+        "Heat Loss After (W)": f"{q_ins:.0f}",
+        "Saving (THB/Year)": money_save_year,
+        "Investment (THB)": invest_cost,
+        "Payback (Months)": payback
+    })
+    st.success(f"เพิ่มรายการ '{device_name}' เรียบร้อย!")
+
+# --- 6. DISPLAY RESULTS ---
+st.divider()
+st.header("📊 ผลการวิเคราะห์ (Analysis Results)")
+
+if len(st.session_state.results) > 0:
+    df_res = pd.DataFrame(st.session_state.results)
+    
+    # 6.1 Table
+    st.dataframe(df_res.style.format({
+        "Saving (THB/Year)": "{:,.0f}", 
+        "Investment (THB)": "{:,.0f}",
+        "Payback (Months)": "{:.1f}"
+    }), use_container_width=True)
+
+    # 6.2 Summary Metrics
+    total_save = df_res["Saving (THB/Year)"].sum()
+    total_invest = df_res["Investment (THB)"].sum()
+    avg_payback = df_res["Payback (Months)"].mean()
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("ผลประหยัดรวม (บาท/ปี)", f"{total_save:,.0f}")
+    m2.metric("เงินลงทุนรวม (บาท)", f"{total_invest:,.0f}")
+    m3.metric("คืนทุนเฉลี่ย (เดือน)", f"{avg_payback:.1f}")
+
+    # 6.3 Graphs
+    st.subheader("กราฟเปรียบเทียบ")
+    
+    # Prepare data for plotting
+    df_plot = df_res.copy()
+    df_plot["Heat Loss Before (kW)"] = df_plot["Heat Loss Before (W)"].astype(float) / 1000
+    df_plot["Heat Loss After (kW)"] = df_plot["Heat Loss After (W)"].astype(float) / 1000
+    
+    col_g1, col_g2 = st.columns(2)
+    
+    with col_g1:
+        st.write("**การสูญเสียความร้อน (kW)**")
+        st.bar_chart(df_plot.set_index("Equipment")[["Heat Loss Before (kW)", "Heat Loss After (kW)"]])
+    
+    with col_g2:
+        st.write("**ระยะเวลาคืนทุน (เดือน)**")
+        st.bar_chart(df_plot.set_index("Equipment")["Payback (Months)"])
+
+    # Feature: CSV Download
+    csv = df_res.to_csv(index=False).encode('utf-8')
+    st.download_button("📥 ดาวน์โหลดรายงาน (.csv)", data=csv, file_name="insulation_report.csv", mime="text/csv")
+
+    # Feature: Clear Data
+    if st.button("ล้างข้อมูลทั้งหมด"):
+        st.session_state.results = []
+        st.experimental_rerun()
+
+else:
+    st.info("ยังไม่มีข้อมูล กรุณากรอกข้อมูลและกดปุ่ม 'เพิ่มรายการ' ด้านบน")
+
+# --- 7. EDUCATIONAL RESOURCES ---
+with st.expander("📚 สูตรคำนวณและแหล่งอ้างอิง (Reference)"):
+    st.markdown("""
+    ### 1. สูตรคำนวณ (Calculation Formulas)
+    อ้างอิงตามมาตรฐาน **ASTM C680** และหลักการ Heat Transfer พื้นฐาน
+    
+    **สมการการสูญเสียความร้อน (Heat Loss):**
+    $$Q = \\frac{2\pi L (T_{process} - T_{ambient})}{\\frac{\ln(r_{out}/r_{in})}{k} + \\frac{1}{h \cdot r_{out}}}$$
+    
+    * $Q$: อัตราการสูญเสียความร้อน (Watt)
+    * $k$: ค่าการนำความร้อนของฉนวน (W/m·K)
+    * $h$: สัมประสิทธิ์การพาความร้อนที่ผิว (W/m²·K)
+    
+    ### 2. สมบัติของไอน้ำ (Steam Properties)
+    ค่า Enthalpy และอุณหภูมิอิ่มตัว อ้างอิงจาก **IAPWS Industrial Formulation 1997**
+    
+    ### 3. มาตรฐานอ้างอิง
+    * **ASTM C680:** Standard Practice for Estimate of the Heat Gain or Loss
+    * **ISO 12241:** Thermal insulation for building equipment and industrial installations
+    * **MIME (Thailand):** กรมพัฒนาพลังงานทดแทนและอนุรักษ์พลังงาน
+    """)
+
+# --- 8. PROPERTY TABLES ---
+with st.expander("📋 ตารางคุณสมบัติฉนวนและไอน้ำ"):
+    c1, c2 = st.columns(2)
+    with c1:
+        st.write("**ตารางไอน้ำ (Steam Table)**")
+        st.dataframe(df_steam)
+    with c2:
+        st.write("**ค่า k ของฉนวน (Insulation k-value)**")
+        st.write(pd.DataFrame.from_dict(insulation_data, orient='index', columns=['k-value (W/m.K)']))
+
+# Footer
+st.markdown("---")
+st.caption("Developed by EnergyMan AI | เพื่อการอนุรักษ์พลังงานที่ยั่งยืน 🌱")
